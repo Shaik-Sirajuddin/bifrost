@@ -33,7 +33,12 @@ const OUT = args.out || "tmp/harness-cache-parity.md";
 const HTML = args.html || "tmp/newman-report.html";
 
 const dir = dirname(GLOB);
-const pattern = new RegExp("^" + basename(GLOB).replace(/[.]/g, "\\.").replace(/\*/g, ".*") + "$");
+// Escape every regex metacharacter except *, then translate * to .*. Escaping only
+// "." left \ ^ $ | ? + ( ) [ ] { } live, so a glob containing any of them built a
+// regex that matched the wrong files, or threw on an unbalanced bracket.
+const globToRegExp = (glob) =>
+  new RegExp("^" + glob.replace(/[\\^$.|?+()[\]{}]/g, "\\$&").replace(/\*/g, ".*") + "$");
+const pattern = globToRegExp(basename(GLOB));
 const fragmentFiles = existsSync(dir) ? readdirSync(dir).filter((f) => pattern.test(f)) : [];
 
 const rows = [];
@@ -81,7 +86,6 @@ const delta = (d, b) => {
 // Round 34: direct-vs-Bifrost cache anchor parity, pivoted so each case is one row and the legs
 // are columns - the comparison is only meaningful read across a row.
 // ---------------------------------------------------------------------------------------------
-const LEG_ORDER = ["direct", "bifrost_messages", "bifrost_responses"];
 const anchorCases = new Map();
 for (const r of anchors) {
   const entry = anchorCases.get(r.caseKey) || { caseKey: r.caseKey, caseLabel: r.caseLabel, legs: {} };
@@ -106,16 +110,25 @@ const legVerdict = (entry, leg) => {
   const parityOk = (r.hitRate || 0) >= (d.hitRate || 0) - PARITY_TOLERANCE_PP / 100;
   return floorOk && parityOk ? "PASS" : "FAIL";
 };
+// Every recorded leg is scored, so a leg the table has no column for cannot pass unseen.
 const anchorRowVerdict = (entry) =>
-  LEG_ORDER.filter((l) => entry.legs[l]).every((l) => legVerdict(entry, l) === "PASS") ? "PASS" : "FAIL";
+  Object.keys(entry.legs).every((l) => legVerdict(entry, l) === "PASS") ? "PASS" : "FAIL";
 
-// A cell that recorded no cache write never observed a cache being created: {{cachePrefix}} is a
-// static collection variable, so any run inside the provider's cache TTL starts warm and reads a
-// cache some earlier run wrote. That still clears the floor, but it proves only the read path.
-// Since hitRate = read / (read + write + uncached), a warm cell reports ~100% whether the write
-// accounting is correct or silently dropping tokens - the two are indistinguishable from this row.
+// A cell that recorded no cache write across ANY round never observed a cache being created: it
+// read a cache some earlier run wrote, which still clears the floor but proves only the read path.
+// Since hitRate = read / (read + write + uncached), such a cell reports ~100% whether the write
+// accounting is correct or silently dropping tokens - the two are indistinguishable from that row.
 // Flagged rather than failed: a hard write > 0 would fail every legitimate re-run within the TTL.
-const isWarmStart = (r) => (r.write || 0) === 0 && (r.read || 0) > 0;
+//
+// writeTotal sums every round. The `write` field beside it describes the BEST round, which is
+// almost never round 1 - and round 1 is where the write happens. Judging warmth from `write` alone
+// therefore labelled every correct cold run "PASS (warm)", which is how a full matrix of 68 cells
+// came to claim the write path was never exercised while {{pcNonce}} was making each run cold.
+// Fall back to `write` only for producers that predate writeTotal.
+const isWarmStart = (r) => {
+  const written = r.writeTotal !== undefined ? r.writeTotal : r.write;
+  return (written || 0) === 0 && (r.read || 0) > 0;
+};
 
 const matrixVerdict = (r) => {
   const passed =
@@ -178,20 +191,22 @@ if (anchorCases.size) {
   );
   lines.push("");
   lines.push(
-    "| Case | Expect hit | Direct hit | Bifrost /messages | Δ | Bifrost /responses | Δ | Direct r/w/u | /messages r/w/u | /responses r/w/u | Verdict |"
+    "| Case | Expect hit | Direct hit | Bifrost /messages | Δ | Bifrost /responses | Δ | Bifrost /chat | Δ | Direct r/w/u | /messages r/w/u | /responses r/w/u | /chat r/w/u | Verdict |"
   );
-  lines.push("|---|---|---:|---:|---:|---:|---:|---|---|---|---|");
+  lines.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|---|");
   const rwu = (r) => (r ? `${r.read}/${r.write}/${r.uncached}` : "-");
   for (const entry of [...anchorCases.values()].sort((a, b) => a.caseKey.localeCompare(b.caseKey))) {
     const d = entry.legs.direct;
     const m = entry.legs.bifrost_messages;
     const p = entry.legs.bifrost_responses;
+    const c = entry.legs.bifrost_chat;
     lines.push(
       `| \`${entry.caseKey}\` | ${entry.expectHit ? "yes" : "no (floor only)"} ` +
         `| ${d ? pct(d.hitRate) : "-"} ` +
         `| ${m ? pct(m.hitRate) : "-"} | ${d && m ? delta(d.hitRate, m.hitRate) : "-"} ` +
         `| ${p ? pct(p.hitRate) : "-"} | ${d && p ? delta(d.hitRate, p.hitRate) : "-"} ` +
-        `| ${rwu(d)} | ${rwu(m)} | ${rwu(p)} | ${anchorRowVerdict(entry)} |`
+        `| ${c ? pct(c.hitRate) : "-"} | ${d && c ? delta(d.hitRate, c.hitRate) : "-"} ` +
+        `| ${rwu(d)} | ${rwu(m)} | ${rwu(p)} | ${rwu(c)} | ${anchorRowVerdict(entry)} |`
     );
   }
   lines.push("");
@@ -208,10 +223,12 @@ if (matrix.length) {
   lines.push("");
   if (matrix.some(isWarmStart)) {
     lines.push(
-      `\`PASS (warm)\` marks a cell that recorded zero cache writes: it read a cache an earlier run ` +
-        `created, so only the read path was exercised. {{cachePrefix}} is static, so re-running inside ` +
-        `the provider's cache TTL is the normal cause. To prove the write path, run against a cold ` +
-        `cache (wait out the TTL, or perturb the cached prefix).`
+      `\`PASS (warm)\` marks a cell that recorded zero cache writes across every round: it read a cache ` +
+        `an earlier run created, so only the read path was exercised. Each cell salts its prefix with ` +
+        `{{pcNonce}} (fresh per run) so a cold start is the norm; a warm one usually means the salt did ` +
+        `not reach that cell's prefix, or the provider matched a prefix shorter than the salted segment. ` +
+        `Implicit-caching cells are expected here regardless: providers report a read counter for ` +
+        `implicit caching but no write counter, so there is no write for the row to show.`
     );
     lines.push("");
   }
@@ -274,7 +291,7 @@ if (existsSync(HTML)) {
       return `<tr class="${cls(anchorRowVerdict(entry))}">
         <td><code>${esc(entry.caseKey)}</code></td>
         <td>${entry.expectHit ? "yes" : "no (floor only)"}</td>
-        ${cell("direct")}${cell("bifrost_messages")}${cell("bifrost_responses")}
+        ${cell("direct")}${cell("bifrost_messages")}${cell("bifrost_responses")}${cell("bifrost_chat")}
         <td>${anchorRowVerdict(entry)}</td>
       </tr>`;
     })
@@ -318,6 +335,7 @@ if (existsSync(HTML)) {
       <th>Direct hit</th><th>Δ</th>
       <th>Bifrost /messages</th><th>Δ</th>
       <th>Bifrost /responses</th><th>Δ</th>
+      <th>Bifrost /chat</th><th>Δ</th>
       <th>Verdict</th>
     </tr></thead>
     <tbody>

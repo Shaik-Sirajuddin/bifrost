@@ -1,9 +1,15 @@
 package lib
 
 import (
+	"context"
+	"fmt"
 	"io"
+	"runtime/debug"
 	"sync"
 	"time"
+
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // SSEStreamReader is an io.ReadCloser that delivers one event per Read call,
@@ -72,6 +78,9 @@ func (r *SSEStreamReader) Close() error {
 	})
 	return nil
 }
+
+// Closed signals a downstream disconnect even while the producer is waiting for a verdict.
+func (r *SSEStreamReader) Closed() <-chan struct{} { return r.closeCh }
 
 // Send delivers a pre-formatted event to the reader. Returns false if the reader
 // has been closed (client disconnected), in which case the producer should stop.
@@ -142,12 +151,29 @@ func (r *SSEStreamReader) SendDone() bool {
 	return r.Send([]byte("data: [DONE]\n\n"))
 }
 
-// sseHeartbeatFrame is an SSE comment line that every compliant client ignores.
-// Deliberately no trailing blank line: that's the event-dispatch signal, and
-// some deployed decoders (e.g. openai-go ssestream < v3.43.0) dispatch an empty
-// event on it and abort the stream (#5874). A bare comment line is still a real
-// socket write, which is all the disconnect probe needs.
-var sseHeartbeatFrame = []byte(": heartbeat\n")
+// SSEHeartbeatFraming controls how a heartbeat comment is terminated on the wire.
+type SSEHeartbeatFraming uint8
+
+const (
+	// SSEHeartbeatBareCommentLine preserves compatibility with decoders such as
+	// openai-go ssestream before v3.43.0, which dispatch an empty event for a
+	// comment block followed by a blank line (#5874).
+	SSEHeartbeatBareCommentLine SSEHeartbeatFraming = iota
+	// SSEHeartbeatDelimitedCommentBlock emits a self-contained comment block for
+	// clients that parse streams as blank-line-delimited blocks.
+	SSEHeartbeatDelimitedCommentBlock
+	// SSEHeartbeatNone writes nothing. Some official decoders reject every SSE line that
+	// is not "data:" or blank - the google-genai Python SDK json.loads a comment line and
+	// raises UnknownApiResponseError - so no comment framing is safe for them. A route on
+	// this framing keeps only reactive (write-failure-based) disconnect detection, like
+	// Bedrock's binary EventStream route.
+	SSEHeartbeatNone
+)
+
+var (
+	sseHeartbeatFrame          = []byte(": heartbeat\n")
+	sseDelimitedHeartbeatFrame = []byte(": heartbeat\n\n")
+)
 
 // SendHeartbeat sends a no-op SSE comment line purely to force an additional
 // downstream write attempt. Client-disconnect detection in this reader is
@@ -180,6 +206,12 @@ var sseHeartbeatFrame = []byte(": heartbeat\n")
 // itself and each Send ends in "\n\n", so the stream is always at a boundary there and
 // heartbeats are never skipped.
 func (r *SSEStreamReader) SendHeartbeat() bool {
+	return r.SendHeartbeatWithFraming(SSEHeartbeatBareCommentLine)
+}
+
+// SendHeartbeatWithFraming sends a no-op SSE heartbeat using the requested wire framing.
+// It preserves SendHeartbeat's line-boundary and disconnect-detection semantics.
+func (r *SSEStreamReader) SendHeartbeatWithFraming(framing SSEHeartbeatFraming) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// A real disconnect outranks a skip: report it even when mid-line.
@@ -188,10 +220,14 @@ func (r *SSEStreamReader) SendHeartbeat() bool {
 		return false
 	default:
 	}
-	if !r.atLineBoundary {
+	if !r.atLineBoundary || framing == SSEHeartbeatNone {
 		return true
 	}
-	return r.sendLocked(sseHeartbeatFrame)
+	heartbeatFrame := sseHeartbeatFrame
+	if framing == SSEHeartbeatDelimitedCommentBlock {
+		heartbeatFrame = sseDelimitedHeartbeatFrame
+	}
+	return r.sendLocked(heartbeatFrame)
 }
 
 // Done closes the event channel, signaling to Read that the stream is finished.
@@ -254,4 +290,72 @@ func StopSSEHeartbeat(reader *SSEStreamReader, done chan struct{}, exited <-chan
 	close(done)
 	reader.Close()
 	<-exited
+}
+
+// RecoverStreamProducer is deferred by the goroutine that turns a provider stream into
+// client frames. That goroutine runs after the HTTP handler has returned, outside
+// RecoveryMiddleware, so a panic in a chunk converter or a stream-chunk plugin hook would
+// otherwise end the whole process. It logs the panic, calls onPanic (when non-nil) so the
+// producer can write a terminal error frame in its route's format while the client stream
+// is still open, cancels the upstream request and drains stream so the provider goroutine
+// is not left blocked on a send, then returns so the producer's own deferred teardown
+// closes the client stream. A panic inside onPanic is contained; cancel and drain still run.
+//
+// Defer it after the producer's teardown defer, so it runs first and the drain finishes
+// before the trace completes, the same order the client-disconnect path uses.
+func RecoverStreamProducer(cancel context.CancelFunc, stream <-chan *schemas.BifrostStreamChunk, onPanic func()) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	if logger != nil {
+		logger.Error(fmt.Sprintf("recovered from panic in stream producer: %s\n%s", PanicSummary(r), debug.Stack()))
+	}
+	if onPanic != nil {
+		RunRecovered("stream producer error frame", onPanic)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if stream != nil {
+		for range stream {
+		}
+	}
+}
+
+// StreamProducerPanicMessage is the message of the error frame a stream producer emits
+// after RecoverStreamProducer catches a panic.
+const StreamProducerPanicMessage = "internal error while streaming the response"
+
+// StreamProducerPanicError is the error a stream producer frames for the client after a
+// recovered panic. It carries no detail of the panic itself.
+func StreamProducerPanicError() *schemas.BifrostError {
+	return &schemas.BifrostError{
+		IsBifrostError: true,
+		StatusCode:     schemas.Ptr(500),
+		Error: &schemas.ErrorField{
+			Type:    schemas.Ptr("server_error"),
+			Message: StreamProducerPanicMessage,
+		},
+	}
+}
+
+// RunRecovered calls fn and contains a panic in it. A stream producer's deferred teardown
+// runs after RecoverStreamProducer, so a panic in one of its steps (an integration's
+// stream cleanup, the trace completer, a transport post-hook completer) is a new panic
+// that nothing else catches. Wrapping each such step keeps the steps after it, including
+// closing the client stream, running.
+func RunRecovered(what string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil && logger != nil {
+			logger.Error(fmt.Sprintf("recovered from panic in %s: %s\n%s", what, PanicSummary(r), debug.Stack()))
+		}
+	}()
+	fn()
+}
+
+// PanicSummary describes a recovered panic value without echoing arbitrary content.
+// See providerUtils.PanicSummary.
+func PanicSummary(r any) string {
+	return providerUtils.PanicSummary(r)
 }

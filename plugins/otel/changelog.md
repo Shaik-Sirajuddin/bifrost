@@ -1,3 +1,2 @@
-- feat: add separate headers support for traces and metrics in OTEL collector (#5940)
-- feat: add support for a separate metrics tab independent of traces for OTEL (#5939)
-- chore: upgraded core to v1.7.11 and framework to v1.5.9
+- fix: OTLP HTTP trace and metrics export refuse redirects instead of resending the batch and its headers to the redirect target. Behaviour change: a collector that relies on a 307 or 308 redirect now fails every export and must be configured with its final URL. HTTP metrics export now honours `export_timeout` (10s when unset), and the `OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` environment variables no longer apply to it
+- [feat]: expose trace export failures and circuit-breaker skips as OTLP counters [@Constantine3](https://github.com/Constantine3)
